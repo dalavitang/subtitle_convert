@@ -113,9 +113,11 @@ def timestamp_to_timecode(timestamp, framerate):
     frame_time = 1000 / framerate
     tc_hh, tc_mm, ts_ss_ms = timestamp.split(":")
     tc_ss, ts_ms = ts_ss_ms.split(",")
-    tc_ff = round(int(ts_ms) / frame_time)
-    tc_string = tc_hh + ":" + tc_mm + ":" + tc_ss + ":" + str(tc_ff).zfill(2)
-    return tc_string
+    total_ms = (
+        (int(tc_hh) * 3600 + int(tc_mm) * 60 + int(tc_ss)) * 1000 + int(ts_ms)
+    )
+    frame_number = round(total_ms / frame_time)
+    return frames_to_timecode(frame_number, framerate)
 
 
 def is_timestamp(s):
@@ -127,6 +129,60 @@ def align_timecode(source_tc, frames_diff, framerate, drop_frame=False):
         timecode_to_frames(source_tc, framerate, drop_frame) + frames_diff
     )
     return frames_to_timecode(target_frame_count, framerate, drop_frame)
+
+
+def add_seconds_to_time(value, offset_seconds):
+    if is_timestamp(value):
+        separator = ","
+    else:
+        separator = ";" if ";" in value else ":"
+    time_part, sub_frames = value.rsplit(separator, 1)
+    tc_hh, tc_mm, tc_ss = (int(part) for part in time_part.split(":"))
+    total_seconds = tc_hh * 3600 + tc_mm * 60 + tc_ss + offset_seconds
+    clamped = total_seconds < 0
+    if clamped:
+        total_seconds = 0
+    new_hh, remainder = divmod(total_seconds, 3600)
+    new_mm, new_ss = divmod(remainder, 60)
+    shifted = (
+        str(new_hh).zfill(2)
+        + ":"
+        + str(new_mm).zfill(2)
+        + ":"
+        + str(new_ss).zfill(2)
+        + separator
+        + sub_frames
+    )
+    return shifted, clamped
+
+
+def offset_blocks(blocks, offset_seconds):
+    clamped_count = 0
+    for b in blocks:
+        b.timecode_in, clamped_in = add_seconds_to_time(b.timecode_in, offset_seconds)
+        b.timecode_out, clamped_out = add_seconds_to_time(b.timecode_out, offset_seconds)
+        clamped_count += clamped_in + clamped_out
+    return clamped_count
+
+
+def aligned_suffix(target_tc, framerate):
+    return (
+        "_alignedTo_"
+        + target_tc[0:2]
+        + "-"
+        + target_tc[3:5]
+        + "-"
+        + target_tc[6:8]
+        + "-"
+        + target_tc[9:11]
+        + "_"
+        + str(framerate)
+        + "FPS"
+    )
+
+
+def offset_suffix(offset_seconds):
+    return f"_offset{offset_seconds:+d}s"
 
 
 def _md_escape_field(text):
@@ -175,6 +231,19 @@ def _str_to_frames(s, framerate, drop_frame):
     if is_timestamp(s):
         s = timestamp_to_timecode(s, framerate)
     return timecode_to_frames(s, framerate, drop_frame)
+
+
+def _timecode_blocks(blocks, framerate):
+    result = []
+    for b in blocks:
+        tc_in = b.timecode_in
+        tc_out = b.timecode_out
+        if is_timestamp(tc_in):
+            tc_in = timestamp_to_timecode(tc_in, framerate)
+        if is_timestamp(tc_out):
+            tc_out = timestamp_to_timecode(tc_out, framerate)
+        result.append(CaptionBlock(tc_in, tc_out, b.lines, b.frame_in, b.frame_out))
+    return result
 
 
 def set_frame_numbers(blocks, framerate, drop_frame):
@@ -478,13 +547,33 @@ def detect_framerate(input_lines):
     return best, True
 
 
+TOLERANCE_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|f)?$", re.IGNORECASE)
+
+
+def tolerance_to_frames(value, framerate):
+    match = TOLERANCE_PATTERN.match(str(value).strip())
+    if match is None:
+        raise ValueError(
+            f"invalid tolerance '{value}' "
+            "(use frames: 5 / 5f, milliseconds: 200ms, or seconds: 0.5s)"
+        )
+    amount = float(match.group(1))
+    unit = (match.group(2) or "f").lower()
+    if unit == "ms":
+        return round(amount * framerate / 1000)
+    if unit == "s":
+        return round(amount * framerate)
+    return round(amount)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("input_file", nargs="?", default=None)
     parser.add_argument("output_file", nargs="?", default=None)
     parser.add_argument("-i", "--input", action="append", dest="input_files")
     parser.add_argument("-o", "--output", default=None, dest="output_file_flag")
-    parser.add_argument("-tl", "--tolerance", type=int, default=0)
+    parser.add_argument("-tl", "--tolerance", default="0")
+    parser.add_argument("-s", "--offsetseconds", type=int, default=0)
     parser.add_argument("-if", "--inputformat", choices=["avid", "csv", "pr", "srt", "md"])
     parser.add_argument("-of", "--outputformat", action="append",
                         choices=["avid", "csv", "pr", "srt", "md"])
@@ -647,57 +736,27 @@ if __name__ == "__main__":
             except os.error as err:
                 print(str(err))
                 sys.exit(2)
-            if origin_tc == target_tc:
-                output_base_name = output_base_dir_pair[0]
-            else:
-                output_base_name = (
-                    output_base_dir_pair[0]
-                    + "_alignedTo_"
-                    + target_tc[0:2]
-                    + "-"
-                    + target_tc[3:5]
-                    + "-"
-                    + target_tc[6:8]
-                    + "-"
-                    + target_tc[9:11]
-                    + "_"
-                    + str(framerate)
-                    + "FPS"
-                )
+            output_base_name = output_base_dir_pair[0]
+            if origin_tc != target_tc:
+                output_base_name += aligned_suffix(target_tc, framerate)
         else:
+            input_base_name = input_base_dir_pair[0]
+            if args.offsetseconds:
+                input_base_name = re.sub(r"_offset[+-]\d+s$", "", input_base_name)
             if origin_tc == target_tc:
-                output_base_name = input_base_dir_pair[0]
+                output_base_name = input_base_name
             else:
-                if re.match(r".*_alignedTo_\d\d-\d\d-\d\d-\d\d_", input_base_dir_pair[0]):
+                if re.match(r".*_alignedTo_\d\d-\d\d-\d\d-\d\d_", input_base_name):
                     output_base_name = (
-                        re.split(r"_alignedTo_", input_base_dir_pair[0], 1)[0]
-                        + "_alignedTo_"
-                        + target_tc[0:2]
-                        + "-"
-                        + target_tc[3:5]
-                        + "-"
-                        + target_tc[6:8]
-                        + "-"
-                        + target_tc[9:11]
-                        + "_"
-                        + str(framerate)
-                        + "FPS"
+                        re.split(r"_alignedTo_", input_base_name, 1)[0]
+                        + aligned_suffix(target_tc, framerate)
                     )
                 else:
-                    output_base_name = (
-                        input_base_dir_pair[0]
-                        + "_alignedTo_"
-                        + target_tc[0:2]
-                        + "-"
-                        + target_tc[3:5]
-                        + "-"
-                        + target_tc[6:8]
-                        + "-"
-                        + target_tc[9:11]
-                        + "_"
-                        + str(framerate)
-                        + "FPS"
+                    output_base_name = input_base_name + aligned_suffix(
+                        target_tc, framerate
                     )
+        if args.offsetseconds:
+            output_base_name += offset_suffix(args.offsetseconds)
 
         # Parse input into blocks
         if input_file_type == "avid":
@@ -772,6 +831,10 @@ if __name__ == "__main__":
         else:
             drop_frame = args.dropframe
 
+        if args.copytimestamp and origin_tc != target_tc:
+            print("Error: --copytimestamp is incompatible with timecode alignment")
+            sys.exit(2)
+
         offset_frames = timecode_to_frames(target_tc, framerate, drop_frame) - timecode_to_frames(
             origin_tc, framerate, drop_frame
         )
@@ -780,23 +843,11 @@ if __name__ == "__main__":
             print("Error: -o required for combine mode")
             sys.exit(2)
         output_base_dir_pair = os.path.splitext(output_file)
-        if origin_tc == target_tc:
-            output_base_name = output_base_dir_pair[0]
-        else:
-            output_base_name = (
-                output_base_dir_pair[0]
-                + "_alignedTo_"
-                + target_tc[0:2]
-                + "-"
-                + target_tc[3:5]
-                + "-"
-                + target_tc[6:8]
-                + "-"
-                + target_tc[9:11]
-                + "_"
-                + str(framerate)
-                + "FPS"
-            )
+        output_base_name = output_base_dir_pair[0]
+        if origin_tc != target_tc:
+            output_base_name += aligned_suffix(target_tc, framerate)
+        if args.offsetseconds:
+            output_base_name += offset_suffix(args.offsetseconds)
 
         if input_file_type == "avid":
             blocks1 = read_amc(lines1)
@@ -817,9 +868,17 @@ if __name__ == "__main__":
             print("Unknown input format")
             sys.exit(2)
 
+        try:
+            tolerance_frames = tolerance_to_frames(args.tolerance, framerate)
+        except ValueError as err:
+            print(f"Error: {err}")
+            sys.exit(2)
+
         set_frame_numbers(blocks1, framerate, drop_frame)
         set_frame_numbers(blocks2, framerate, drop_frame)
-        blocks, overlap_msgs = merge_blocks(blocks1, blocks2, framerate, drop_frame, args.tolerance)
+        blocks, overlap_msgs = merge_blocks(
+            blocks1, blocks2, framerate, drop_frame, tolerance_frames
+        )
 
     # Determine language count
     detected = max((len(b.lines) for b in blocks), default=1)
@@ -888,26 +947,31 @@ if __name__ == "__main__":
             elif ans == "n":
                 sys.exit()
 
-    if input_file_type in ("csv", "md") and blocks and is_timestamp(blocks[0].timecode_in):
-        if not args.copytimestamp or "avid" in output_formats or "pr" in output_formats:
-            for b in blocks:
-                b.timecode_in = timestamp_to_timecode(b.timecode_in, framerate)
-                b.timecode_out = timestamp_to_timecode(b.timecode_out, framerate)
-
-    if input_file_type == "srt" and blocks and is_timestamp(blocks[0].timecode_in) and ("avid" in output_formats or "pr" in output_formats):
+    if not args.copytimestamp and input_file_type in ("csv", "md") and blocks and is_timestamp(blocks[0].timecode_in):
         for b in blocks:
             b.timecode_in = timestamp_to_timecode(b.timecode_in, framerate)
             b.timecode_out = timestamp_to_timecode(b.timecode_out, framerate)
+
+    if args.offsetseconds:
+        clamped_count = offset_blocks(blocks, args.offsetseconds)
+        if clamped_count:
+            print(
+                f"\033[33mWarning: {clamped_count} time value(s) clamped at 00:00:00 "
+                f"when applying offset {args.offsetseconds:+d}s\033[0m"
+            )
 
     ext_map = {"avid": ".txt", "csv": ".csv", "pr": ".txt", "srt": ".srt", "md": ".md"}
 
     for fmt in output_formats:
         ext = ext_map[fmt]
+        fmt_blocks = blocks
+        if fmt in ("avid", "pr"):
+            fmt_blocks = _timecode_blocks(blocks, framerate)
         if do_split:
             for lang in range(target):
                 output_file = output_base_name + "_L" + str(lang + 1) + ext
                 print(f"\n\n\nWriting L{lang + 1} to {output_file}\n\n{sof_string}")
-                split = split_blocks(blocks, lang, target)
+                split = split_blocks(fmt_blocks, lang, target)
                 output_lines = []
                 if fmt == "md":
                     output_lines.append(f"# {output_base_name}_L{lang + 1}\n\n")
@@ -933,15 +997,15 @@ if __name__ == "__main__":
             if fmt == "md":
                 output_lines.append(f"# {output_base_name}\n\n")
             if fmt == "avid":
-                output_lines += write_amc(blocks)
+                output_lines += write_amc(fmt_blocks)
             elif fmt == "csv":
-                output_lines += write_csv(blocks, CSV_QUOTE_OUT)
+                output_lines += write_csv(fmt_blocks, CSV_QUOTE_OUT)
             elif fmt == "pr":
-                output_lines += write_pr(blocks)
+                output_lines += write_pr(fmt_blocks)
             elif fmt == "srt":
-                output_lines += write_srt(blocks, framerate, args.copytimestamp)
+                output_lines += write_srt(fmt_blocks, framerate, args.copytimestamp)
             elif fmt == "md":
-                output_lines += write_md(blocks)
+                output_lines += write_md(fmt_blocks)
             with open(output_file, "w", encoding=decoder) as f:
                 for line in output_lines:
                     print(line, end="")

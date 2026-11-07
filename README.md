@@ -6,6 +6,7 @@ Key features:
 
 - **Five subtitle formats** — Read and write Avid Subcap (`.txt`), CSV (`.csv`), Adobe Premiere Pro native subtitles (`.txt`), SRT (`.srt`), and Markdown tables (`.md`).
 - **Timecode alignment** — Shift all timecodes by a frame offset. Specify origin and target timecodes; the script computes the difference and realigns every caption.
+- **Seconds offset** — Shift all timestamps/timecodes by a whole number of seconds (`-s`). Milliseconds and frames are left untouched; negative values are allowed and clamped at zero.
 - **Combine/merge mode** — Feed two subtitle files at once, aligned. Overlapping blocks are merged by tolerance, and the result is written as one unified file.
 - **Multi-language splitting** — If your subtitle file contains multiple language columns, split them into independent files (`_L1`, `_L2`, etc.).
 - **Auto framerate detection** — For SRT input, the script scans millisecond values and matches the best common framerate (24, 25, 30, 48, 50, 60 fps). Override with `-r` if needed.
@@ -40,7 +41,8 @@ Positional arguments (`input_file`, `output_file`) are optional when the equival
 | `-f`, `--fromtimecode TC` | `00:00:00:00` | Origin timecode for alignment (format: `HH:MM:SS:FF`). |
 | `-t`, `--totimecode TC` | `00:00:00:00` | Target timecode for alignment. When different from `-f`, the offset is applied to all captions. |
 | `-df`, `--dropframe` | *(auto)* | Force drop-frame timecode. If omitted and framerate is 29.97 or 59.94, prompts interactively. |
-| `-tl`, `--tolerance N` | `0` | Frame tolerance when merging overlapping blocks in combine mode. |
+| `-tl`, `--tolerance N` | `0` | Merge tolerance for combine mode. Accepts frames (`5` / `5f`), milliseconds (`200ms`), or seconds (`0.5s`). |
+| `-s`, `--offsetseconds N` | `0` | Shift all timestamps/timecodes by N whole seconds (may be negative). Milliseconds (`HH:MM:SS,mmm`) and frames (`HH:MM:SS:FF` / `;FF`) are preserved. Values pushed before `00:00:00` are clamped with a warning. |
 | `-c`, `--copytimestamp` | *(off)* | Skip timestamp ↔ timecode conversion when reading/writing SRT. Preserves raw `HH:MM:SS,mmm` strings in CSV/MD roundtrips. Incompatible with alignment. |
 | `-D`, `--decoder ENC` | `utf-8-sig` | Input file encoding. |
 | `-qr`, `--quoteread CHAR` | auto | CSV quote character for reading. Use bare `-qr` to prompt interactively. |
@@ -76,7 +78,21 @@ Splits multi-language data into N separate output files (`_L1`, `_L2`, …, `_LN
 
 **`-tl` / `--tolerance`**
 
-In combine mode (two input files), this is the number of frames by which overlapping blocks may differ before they are considered separate entries. Larger values merge more aggressively.
+In combine mode (two input files), this is the tolerance by which overlapping blocks may differ before they are considered separate entries. Larger values merge more aggressively. Accepts:
+
+| Form | Meaning |
+|------|---------|
+| `5` or `5f` | 5 frames (default unit, backward compatible) |
+| `200ms` | 200 milliseconds, converted to frames using the resolved framerate |
+| `0.5s` | 0.5 seconds, converted to frames using the resolved framerate |
+
+The conversion happens after the framerate is determined, so auto-detected SRT framerates are respected. Values are rounded to the nearest frame; for drop-frame rates the framerate itself (e.g. 29.97) is used, matching real elapsed frames. `-tl` is ignored outside combine mode.
+
+**`-s` / `--offsetseconds`**
+
+Shifts every caption by an integer number of seconds by adjusting only the `HH:MM:SS` part of each timestamp or timecode. The milliseconds of SRT timestamps and the frame field of timecodes are copied through unchanged — no frame math is involved, so drop-frame and non-integer framerates are safe. Positive values shift later, negative values shift earlier. Any value that would fall before `00:00:00` is clamped to `00:00:00` and a warning is printed.
+
+`-s` can be combined with `-c` to preserve SRT milliseconds exactly, and with `-f`/`-t` to apply frame alignment first and then the whole-second shift.
 
 **`-c` / `--copytimestamp`**
 
@@ -85,10 +101,11 @@ Skips the `HH:MM:SS,mmm` (SRT timestamp) ↔ `HH:MM:SS:FF` (timecode) conversion
 Format-specific behavior:
 
 - **SRT input/output with `-c`**: raw timestamps are stored and written directly. No framerate needed. `-r` is ignored (a warning is shown).
+- **Without `-c`**: SRT timestamps travel through frame-based timecode, so milliseconds that do not sit exactly on a frame boundary are rounded to the nearest frame (e.g. `,990` at 25 fps becomes `,000` of the next second). Use `-c` when millisecond-exact output is required.
 - **CSV/MD input with `-c`**: if the file contains timestamps, they are preserved as-is. If it contains timecodes, no conversion happens.
-- **Avid/PR with `-c`**: the user is prompted — `-c` has no effect on these formats since they always use timecode. CSV/MD input containing timestamps destined for avid/pr output is converted to timecode regardless of `-c`.
+- **Avid/PR with `-c`**: the user is prompted — `-c` has no effect on these formats since they always use timecode. Timestamps destined for avid/pr output are converted to timecode, while SRT/CSV/MD outputs produced in the same run keep the raw timestamps.
 - **Drop-frame timelines**: when SRT files originate from a drop-frame timeline (29.97 or 59.94 fps), use `-c` to avoid precision loss. The frame-to-millisecond math in drop-frame timecode is inherently lossy — converting through timecode and back can shift timestamps by a frame. `-c` preserves the original SRT millisecond values intact.
-- **Incompatibilities**: `-c` cannot be used with timecode alignment (`-f`/`-t`).
+- **Incompatibilities**: `-c` cannot be used with timecode alignment (`-f`/`-t`), in both single-file and combine mode.
 
 **`-qr` / `--quoteread` and `-qw` / `--quotewrite`**
 
@@ -116,6 +133,15 @@ If timecode alignment is active (`-f` and `-t` differ), a suffix is appended:
 ```
 
 When the base name already contains `_alignedTo_` from a previous alignment, the old suffix is replaced rather than stacked.
+
+If a seconds offset is active (`-s`), an offset suffix is appended as well:
+
+```
+{base}_offset+30s
+{base}_offset-10s
+```
+
+The offset suffix is appended even when `-o` is specified, matching alignment behavior. When `-o` is omitted, an existing `_offset±Ns` suffix on the input name is replaced rather than stacked. When both alignment and a seconds offset are active, the suffixes are combined as `{base}_alignedTo_HH-MM-SS-FF_{fps}FPS_offset±Ns`.
 
 **Extension per format:**
 
@@ -154,14 +180,35 @@ Convert SRT to Avid Subcap format:
 python subtitle_convert.py subs.srt -of avid -o output.txt
 ```
 
-Shift timecodes by 1 hour, output to SRT:
+Shift timecodes by 1 hour, output to SRT (writes `aligned_alignedTo_01-00-00-00_25FPS.srt`):
 ```
 python subtitle_convert.py input.srt -f 00:00:00:00 -t 01:00:00:00 -o aligned.srt
+```
+
+Shift all captions 30 seconds later without touching milliseconds (writes `subs_offset+30s.srt`):
+```
+python subtitle_convert.py subs.srt -of srt -s 30
+```
+
+Shift all captions 10 seconds earlier, preserving raw SRT milliseconds exactly (writes `subs_offset-10s.srt`):
+```
+python subtitle_convert.py subs.srt -of srt -c -s -10
+```
+
+Apply frame alignment and a whole-second offset in one pass
+(writes `input_alignedTo_01-00-00-00_25FPS_offset+30s.srt`):
+```
+python subtitle_convert.py input.srt -of srt -f 00:00:00:00 -t 01:00:00:00 -s 30
 ```
 
 Combine two SRT files, merge overlapping blocks with 5-frame tolerance:
 ```
 python subtitle_convert.py -i dialog.srt -i titles.srt -o combined.srt -tl 5
+```
+
+Same combine, but with a 200 ms tolerance instead of frames:
+```
+python subtitle_convert.py -i dialog.srt -i titles.srt -o combined.srt -tl 200ms
 ```
 
 Split a multi-language CSV into 3 separate SRT files:
