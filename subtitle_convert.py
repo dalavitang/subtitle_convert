@@ -1,12 +1,13 @@
 import argparse
 import csv
 import io
-import math
 import os
 import re
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from fractions import Fraction
+from functools import lru_cache
 from itertools import chain
 from tempfile import TemporaryDirectory
 
@@ -18,6 +19,43 @@ TIMECODE = r"\d{2,}:\d{2}:\d{2}[:;]\d{2,}"
 SRT_TIMING = re.compile(rf"({TIMESTAMP})\s+-->\s+({TIMESTAMP})(?:\s+.*)?")
 # Premiere text exports can also use periods or semicolons between components.
 FRAME_FIELDS = re.compile(r"(\d{2,})[:;.](\d{2})[:;.](\d{2})[:;.](\d{2,})")
+DROP_COUNTS = {Fraction(30000, 1001): 2, Fraction(60000, 1001): 4}
+NTSC_ALIASES = {Fraction("29.97"): Fraction(30000, 1001), Fraction("59.94"): Fraction(60000, 1001)}
+# Also accept the decimal representation of an already evaluated NTSC ratio.
+NTSC_ALIASES.update((Fraction(str(float(rate))), rate) for rate in DROP_COUNTS)
+
+
+@lru_cache(maxsize=32, typed=True)
+def frame_rate(value):
+    """Resolve CLI rate names and ratios to the physical frames per second."""
+    try:
+        rate = value if isinstance(value, Fraction) else Fraction(str(value))
+    except (ValueError, ZeroDivisionError):
+        raise ValueError(f"invalid framerate '{value}'") from None
+    if round(rate) < 1:
+        raise ValueError("framerate must round to at least one frame per second")
+    return NTSC_ALIASES.get(rate, rate)
+
+
+def rate_name(rate):
+    if rate in DROP_COUNTS:
+        return f"{float(rate):.2f}"
+    try:
+        return str(float(rate)) if isinstance(rate, Fraction) else str(rate)
+    except OverflowError:
+        raise ValueError("framerate is too large") from None
+
+
+def drop_count(rate):
+    if rate is not None:
+        count = DROP_COUNTS.get(frame_rate(rate))
+        if count is not None:
+            return count
+    raise ValueError("drop-frame arithmetic requires -r 29.97 or -r 59.94 (30000/1001 or 60000/1001)")
+
+
+def has_drop_marker(value):
+    return re.search(r";\d+$", value.rstrip()) is not None
 
 
 @dataclass
@@ -34,48 +72,58 @@ def timecode_to_frames(tc_string, framerate, drop_frame=False):
     if not match:
         raise ValueError(f"invalid timecode '{tc_string}'")
     hours, minutes, seconds, frames = map(int, match.groups())
-    nominal = round(framerate)
+    nominal = round(frame_rate(framerate))
+    dropped = drop_count(framerate) if drop_frame or has_drop_marker(tc_string) else 0
     if minutes >= 60 or seconds >= 60 or frames >= nominal:
-        raise ValueError(f"timecode '{tc_string}' is out of range at {framerate} fps")
+        raise ValueError(f"timecode '{tc_string}' is out of range at {rate_name(framerate)} fps")
     total_minutes = hours * 60 + minutes
     count = (total_minutes * 60 + seconds) * nominal + frames
-    if drop_frame:
-        dropped = nominal // 15
+    if dropped:
         if minutes % 10 and seconds == 0 and frames < dropped:
             raise ValueError(f"'{tc_string}' is a skipped drop-frame timecode")
         count -= dropped * (total_minutes - total_minutes // 10)
     return count
 
 
-def frames_to_timecode(frame_number, framerate, drop_frame=False):
-    nominal = round(framerate)
+def _label_fields(frame_number, framerate, drop_frame):
+    """Return signed whole timecode seconds and the displayed frame field."""
+    nominal = round(frame_rate(framerate))
     if drop_frame:
-        dropped = nominal // 15
+        dropped = drop_count(framerate)
         short_minute = nominal * 60 - dropped
         ten_minutes = nominal * 600 - 9 * dropped
         tens, remainder = divmod(frame_number, ten_minutes)
         frame_number += dropped * (9 * tens + max(0, remainder - dropped) // short_minute)
-    seconds, frames = divmod(frame_number, nominal)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
+    return divmod(frame_number, nominal)
+
+
+def _clock_string(seconds, separator, fraction):
+    hours, remaining = divmod(seconds, 3600)
+    minutes, seconds = divmod(remaining, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{fraction}"
+
+
+def frames_to_timecode(frame_number, framerate, drop_frame=False):
+    if frame_number < 0:
+        raise ValueError("a subtitle timecode cannot be negative")
+    seconds, frames = _label_fields(frame_number, framerate, drop_frame)
     separator = ";" if drop_frame else ":"
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{frames:02d}"
+    return _clock_string(seconds, separator, f"{frames:02d}")
 
 
 def timecode_to_timestamp(tc_string, framerate, drop_frame=False):
     frames = timecode_to_frames(tc_string, framerate, drop_frame)
-    # Keep the existing millisecond truncation, applied to the whole duration.
-    seconds, ms = divmod(int(frames * 1000 / framerate), 1000)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
+    rate = frame_rate(framerate)
+    total_ms = frames * 1000 * rate.denominator // rate.numerator
+    seconds, ms = divmod(total_ms, 1000)
+    return _clock_string(seconds, ",", f"{ms:03d}")
 
 
 def timestamp_to_frames(timestamp, framerate):
     clock, ms = timestamp.split(",")
     hours, minutes, seconds = map(int, clock.split(":"))
     total_ms = ((hours * 60 + minutes) * 60 + seconds) * 1000 + int(ms)
-    return round(total_ms * framerate / 1000)
+    return round(total_ms * frame_rate(framerate) / 1000)
 
 
 def timestamp_to_timecode(timestamp, framerate, drop_frame=False):
@@ -86,14 +134,29 @@ def is_timestamp(s):
     return re.fullmatch(TIMESTAMP, s) is not None
 
 
+def _shift_clock(seconds, separator, fraction, offset_seconds, framerate):
+    shifted = seconds + offset_seconds
+    if shifted < 0:
+        return _clock_string(0, separator, "0" * len(fraction)), True
+    if separator == ";" and shifted % 60 == 0 and shifted // 60 % 10 and int(fraction) < 4:
+        fraction = f"{max(drop_count(framerate), int(fraction)):02d}"
+    return _clock_string(shifted, separator, fraction), False
+
+
+def _align_and_shift(value, offset_frames, offset_seconds, framerate, drop_frame):
+    drop_frame = drop_frame or has_drop_marker(value)
+    frame = _str_to_frames(value, framerate, drop_frame) + offset_frames
+    seconds, field = _label_fields(frame, framerate, drop_frame)
+    # An intermediate negative frame can return to the timeline after the clock shift.
+    return _shift_clock(seconds, ";" if drop_frame else ":", f"{field:02d}", offset_seconds, framerate)
+
+
 def align_timecode(source_tc, frames_diff, framerate, drop_frame=False):
-    target = _str_to_frames(source_tc, framerate, drop_frame) + frames_diff
-    return frames_to_timecode(max(0, target), framerate, drop_frame)
+    return _align_and_shift(source_tc, frames_diff, 0, framerate, drop_frame)[0]
 
 
-def add_seconds_to_time(value, offset_seconds, framerate=29.97, drop_frame=False):
-    timestamp = is_timestamp(value)
-    if timestamp:
+def add_seconds_to_time(value, offset_seconds, framerate=None, drop_frame=False):
+    if is_timestamp(value):
         clock, fraction = value.split(",")
         hours, minutes, seconds = map(int, clock.split(":"))
         separator = ","
@@ -104,31 +167,28 @@ def add_seconds_to_time(value, offset_seconds, framerate=29.97, drop_frame=False
         hours, minutes, seconds = map(int, match.groups()[:3])
         fraction = match[4]
         separator = ";" if drop_frame else value[match.start(4) - 1]
-    shifted = (hours * 60 + minutes) * 60 + seconds + offset_seconds
-    if shifted < 0:
-        return "00:00:00" + separator + "0" * len(fraction), True
-    hours, seconds = divmod(shifted, 3600)
-    minutes, seconds = divmod(seconds, 60)
-    if separator == ";" and minutes % 10 and seconds == 0 and int(fraction) < 4:
-        if round(framerate, 2) not in (29.97, 59.94):
-            raise ValueError("specify -r 29.97 or 59.94 to shift a drop-frame label across this minute")
-        first_frame = round(framerate) // 15
-        fraction = f"{max(first_frame, int(fraction)):02d}"
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}{separator}{fraction}", False
+        if separator == ";" and framerate is not None:
+            timecode_to_frames(value, framerate, True)
+    return _shift_clock((hours * 60 + minutes) * 60 + seconds, separator, fraction, offset_seconds, framerate)
 
 
-def offset_blocks(blocks, offset_seconds, framerate=29.97, drop_frame=False):
+def offset_blocks(blocks, offset_seconds, framerate=None, drop_frame=False, *, offset_frames=0):
+    def shift(value):
+        if offset_frames:
+            return _align_and_shift(value, offset_frames, offset_seconds, framerate, drop_frame)
+        return add_seconds_to_time(value, offset_seconds, framerate, drop_frame)
+
     clamped_count = 0
     for b in blocks:
-        b.timecode_in, clamped_in = add_seconds_to_time(b.timecode_in, offset_seconds, framerate, drop_frame)
-        b.timecode_out, clamped_out = add_seconds_to_time(b.timecode_out, offset_seconds, framerate, drop_frame)
+        b.timecode_in, clamped_in = shift(b.timecode_in)
+        b.timecode_out, clamped_out = shift(b.timecode_out)
         clamped_count += clamped_in + clamped_out
     return clamped_count
 
 
 def aligned_suffix(target_tc, framerate):
     label = re.sub(r"[:;.]", "-", target_tc.strip())
-    return f"_alignedTo_{label}_{framerate}FPS"
+    return f"_alignedTo_{label}_{rate_name(framerate)}FPS"
 
 
 def offset_suffix(offset_seconds):
@@ -183,9 +243,20 @@ def _str_to_frames(s, framerate, drop_frame):
     return timecode_to_frames(s, framerate, drop_frame)
 
 
-def _timecode_blocks(blocks, framerate, drop_frame=False):
+def _timecode_blocks(blocks, framerate, drop_frame=False, *, force_input_drop=None):
+    if force_input_drop is None:
+        force_input_drop = drop_frame
+
     def as_timecode(value):
-        return timestamp_to_timecode(value, framerate, drop_frame) if is_timestamp(value) else value
+        if is_timestamp(value):
+            return timestamp_to_timecode(value, framerate, drop_frame)
+        if not drop_frame:
+            return value
+        if has_drop_marker(value) and frame_rate(framerate) not in DROP_COUNTS:
+            # Copying an existing DF label between text formats needs no playback rate.
+            return value
+        frames = timecode_to_frames(value, framerate, force_input_drop)
+        return frames_to_timecode(frames, framerate, True)
 
     return [replace(b, timecode_in=as_timecode(b.timecode_in), timecode_out=as_timecode(b.timecode_out))
             for b in blocks]
@@ -447,12 +518,12 @@ def tolerance_to_frames(value, framerate):
             f"invalid tolerance '{value}' "
             "(use frames: 5 / 5f, milliseconds: 200ms, or seconds: 0.5s)"
         )
-    amount = float(match.group(1))
+    amount = Fraction(match.group(1))
     unit = (match.group(2) or "f").lower()
     if unit == "ms":
-        return round(amount * framerate / 1000)
+        return round(amount * frame_rate(framerate) / 1000)
     if unit == "s":
-        return round(amount * framerate)
+        return round(amount * frame_rate(framerate))
     return round(amount)
 
 
@@ -475,9 +546,9 @@ def read_blocks(fmt, lines, framerate, drop_frame, copy_timestamp, quotechar):
     elif fmt == "md":
         blocks = read_md(lines)
     elif fmt == "avid":
-        return read_amc(lines)
+        blocks = read_amc(lines)
     else:
-        return read_pr(lines)
+        blocks = read_pr(lines)
     return blocks if copy_timestamp else _timecode_blocks(blocks, framerate, drop_frame)
 
 
@@ -526,10 +597,11 @@ def output_paths(inputs, output, formats, split, origin, target, framerate, seco
     return jobs
 
 
-def write_outputs(jobs, blocks, split, framerate, drop_frame, copy_timestamp, quotechar, encoding):
+def write_outputs(jobs, blocks, split, framerate, drop_frame, copy_timestamp, quotechar, encoding,
+                  *, force_input_drop=None):
     timecodes = blocks
     if copy_timestamp and any(fmt in ("avid", "pr") for fmt, *_ in jobs):
-        timecodes = _timecode_blocks(blocks, framerate, drop_frame)
+        timecodes = _timecode_blocks(blocks, framerate, drop_frame, force_input_drop=force_input_drop)
 
     # Stage every requested conversion before replacing any existing output.
     with ExitStack() as stack:
@@ -611,8 +683,6 @@ def convert(args):
         raise ValueError("specify an output name or -of")
     if args.splitmulti is not None and args.splitmulti < 1:
         raise ValueError("--splitmulti must be positive")
-    if args.framerate is not None and (not math.isfinite(args.framerate) or round(args.framerate) < 1):
-        raise ValueError("--framerate must be finite and round to at least one frame per second")
     if args.copytimestamp and args.fromtimecode != args.totimecode:
         raise ValueError("--copytimestamp is incompatible with timecode alignment")
 
@@ -633,7 +703,7 @@ def convert(args):
 
     quote_in = quote_option(args.quoteread, "read")
     quote_out = quote_option(args.quotewrite, "write") or CSV_QUOTE_OUT
-    framerate = args.framerate or 25
+    framerate = frame_rate(args.framerate) if args.framerate is not None else 25
     messages = []
     srt_sources = [lines for fmt, lines in sources if fmt == "srt"]
     if srt_sources and (not args.copytimestamp or len(inputs) == 2):
@@ -643,36 +713,45 @@ def convert(args):
             messages.append(f"Auto-detected framerate: {detected}fps" if ok else
                             f"Could not detect framerate, defaulting to {detected}fps")
         elif ok and detected != framerate:
-            messages.append(f"Warning: auto-detected {detected}fps, used {framerate}fps")
+            messages.append(f"Warning: auto-detected {detected}fps, used {rate_name(framerate)}fps")
     passthrough = (args.copytimestamp and len(inputs) == 1
                    and not {"avid", "pr"}.intersection(formats)
                    and (bool(srt_sources) or not args.offsetseconds))
     if passthrough and args.framerate is not None:
         messages.append("Warning: --framerate is ignored for timestamp passthrough")
     elif not passthrough and not messages:
-        messages.append(f"Used framerate: {framerate}fps")
+        messages.append(f"Used framerate: {rate_name(framerate)}fps")
 
-    drop_frame = args.dropframe
-    supports_drop_frame = round(framerate, 2) in (29.97, 59.94)
-    if drop_frame and not supports_drop_frame and not passthrough:
-        raise ValueError("--dropframe requires a framerate of 29.97 or 59.94")
-    if supports_drop_frame and not drop_frame and not args.copytimestamp:
-        drop_frame = confirm("Use drop-frame timecode (y/n, default n)? ", default_on_eof=True)
+    # Inspect cue endpoints before choosing a numbering mode for generated labels.
+    tracks = [read_blocks(fmt, lines, framerate, drop_frame=False, copy_timestamp=True, quotechar=quote_in)
+              for fmt, lines in sources]
+    marked = any(has_drop_marker(value) for track in tracks for b in track
+                 for value in (b.timecode_in, b.timecode_out))
+    marked = marked or has_drop_marker(args.fromtimecode) or has_drop_marker(args.totimecode)
+    force_input_drop = args.dropframe
+    supports_drop = frame_rate(framerate) in DROP_COUNTS
+    if supports_drop and not (marked or force_input_drop or args.copytimestamp):
+        force_input_drop = confirm("Use drop-frame timecode (y/n, default n)? ", default_on_eof=True)
+    output_drop = force_input_drop or marked
+    if output_drop and not supports_drop and not passthrough and (force_input_drop or args.framerate is not None):
+        raise ValueError("drop-frame timecode requires -r 29.97 or -r 59.94 (30000/1001 or 60000/1001)")
 
     offset_frames = 0
     if not args.copytimestamp:
-        offset_frames = (timecode_to_frames(args.totimecode, framerate, drop_frame)
-                         - timecode_to_frames(args.fromtimecode, framerate, drop_frame))
+        # Each anchor identifies a physical frame in its source notation.
+        offset_frames = (timecode_to_frames(args.totimecode, framerate, force_input_drop)
+                         - timecode_to_frames(args.fromtimecode, framerate, force_input_drop))
     split = args.splitmulti or 1
     jobs = output_paths(inputs, output, formats, split, args.fromtimecode, args.totimecode,
                         framerate, args.offsetseconds)
-    tracks = [read_blocks(fmt, lines, framerate, drop_frame, args.copytimestamp, quote_in)
-              for fmt, lines in sources]
+    if not args.copytimestamp:
+        tracks = [_timecode_blocks(track, framerate, output_drop, force_input_drop=force_input_drop)
+                  for track in tracks]
     if len(tracks) == 2:
         tolerance = tolerance_to_frames(args.tolerance, framerate)
         for track in tracks:
-            set_frame_numbers(track, framerate, drop_frame)
-        blocks, overlaps = merge_blocks(*tracks, framerate, drop_frame, tolerance)
+            set_frame_numbers(track, framerate, force_input_drop)
+        blocks, overlaps = merge_blocks(*tracks, framerate, output_drop, tolerance)
         messages.extend(overlaps)
     else:
         blocks = tracks[0]
@@ -685,20 +764,20 @@ def convert(args):
         if not confirm("--copytimestamp has no effect on Avid/PR formats. Continue (y/n, default n)? "):
             return
 
-    if args.fromtimecode != args.totimecode:
-        align_blocks(blocks, offset_frames, framerate, drop_frame)
-    if args.offsetseconds:
-        clamped = offset_blocks(blocks, args.offsetseconds, framerate, drop_frame)
+    if offset_frames or args.offsetseconds:
+        # An integer SRT estimate or the default 25 cannot determine the width of a DF gap.
+        offset_rate = None if output_drop and not supports_drop and args.framerate is None else framerate
+        clamped = offset_blocks(blocks, args.offsetseconds, offset_rate, force_input_drop, offset_frames=offset_frames)
         if clamped:
-            messages.append(f"Warning: {clamped} time value(s) clamped at 00:00:00 "
-                            f"when applying offset {args.offsetseconds:+d}s")
+            messages.append(f"Warning: {clamped} time value(s) clamped at 00:00:00 after applying offsets")
     if args.splitmulti:
         width = max((len(b.lines) for b in blocks), default=1)
         if width > split:
             messages.append(f"Warning: data has {width} languages, splitting into {split} files. "
                             "Excess lines joined")
 
-    write_outputs(jobs, blocks, split, framerate, drop_frame, args.copytimestamp, quote_out, args.decoder)
+    write_outputs(jobs, blocks, split, framerate, output_drop, args.copytimestamp, quote_out, args.decoder,
+                  force_input_drop=force_input_drop)
     for message in messages:
         print(message)
 
@@ -710,14 +789,15 @@ def main(argv=None):
     parser.add_argument("-i", "--input", action="append", dest="input_files")
     parser.add_argument("-o", "--output", dest="output_file_flag")
     parser.add_argument("-tl", "--tolerance", default="0")
-    parser.add_argument("-s", "--offsetseconds", type=int, default=0)
+    parser.add_argument("-s", "--offsetseconds", type=int, default=0, help="shift the displayed clock by whole seconds")
     parser.add_argument("-if", "--inputformat", action="append", choices=EXTENSIONS)
     parser.add_argument("-of", "--outputformat", action="append", choices=EXTENSIONS)
     parser.add_argument("-m", "--splitmulti", type=int)
-    parser.add_argument("-r", "--framerate", type=float)
-    parser.add_argument("-f", "--fromtimecode", default="00:00:00:00")
-    parser.add_argument("-t", "--totimecode", default="00:00:00:00")
-    parser.add_argument("-df", "--dropframe", action="store_true")
+    parser.add_argument("-r", "--framerate", metavar="FPS", help="playback rate as a decimal or ratio (e.g. 30000/1001)")
+    parser.add_argument("-f", "--fromtimecode", default="00:00:00:00", help="source frame for timecode alignment")
+    parser.add_argument("-t", "--totimecode", default="00:00:00:00", help="target frame for timecode alignment")
+    parser.add_argument("-df", "--dropframe", action="store_true",
+                        help="force drop-frame numbering, including for colon-written sources and anchors")
     parser.add_argument("-c", "--copytimestamp", action="store_true")
     parser.add_argument("-D", "--decoder", default="utf-8-sig")
     parser.add_argument("-qr", "--quoteread", nargs="?", const="PROMPT")

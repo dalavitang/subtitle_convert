@@ -12,6 +12,57 @@ import subtitle_convert as subtitles
 SCRIPT = Path(subtitles.__file__).resolve()
 
 
+class DropFrameTimingTests(unittest.TestCase):
+    def test_reference_labels_frame_indices_and_elapsed_timestamps(self):
+        # The 59.94 text format numbers individual frames 00..59.
+        examples = [
+            ("00:00:59;29", 29.97, 1799, "00:01:00,026"),
+            ("00:01:00;02", 29.97, 1800, "00:01:00,060"),
+            ("00:00:59;59", 59.94, 3599, "00:01:00,043"),
+            ("00:01:00;04", 59.94, 3600, "00:01:00,060"),
+            ("00:10:00;00", 29.97, 17982, "00:09:59,999"),
+            ("00:10:00;00", 59.94, 35964, "00:09:59,999"),
+            ("01:00:00;00", 29.97, 107892, "00:59:59,996"),
+            ("01:00:00;00", 59.94, 215784, "00:59:59,996"),
+            ("01:00:00:00", 29.97, 108000, "01:00:03,600"),
+            ("01:00:00:00", 59.94, 216000, "01:00:03,600"),
+            ("24:00:00;00", 29.97, 2589408, "23:59:59,913"),
+            ("24:00:00;00", 59.94, 5178816, "23:59:59,913"),
+        ]
+        for label, rate, frame, stamp in examples:
+            with self.subTest(label=label, rate=rate):
+                self.assertEqual(subtitles.timecode_to_frames(label, rate), frame)
+                self.assertEqual(subtitles.frames_to_timecode(frame, rate, ";" in label), label)
+                self.assertEqual(subtitles.timecode_to_timestamp(label, rate), stamp)
+                self.assertEqual(subtitles.timestamp_to_frames(stamp, rate), frame)
+
+    def test_real_clock_positions_and_tolerance_use_the_physical_rate(self):
+        for rate, minute, twelve_hours, six_hour_frames in [
+            ("30000/1001", "00:00:59;28", "12:00:00;01", 647353),
+            ("60000/1001", "00:00:59;56", "12:00:00;03", 1294705),
+        ]:
+            with self.subTest(rate=rate):
+                self.assertEqual(subtitles.timestamp_to_timecode("00:01:00,000", rate, True), minute)
+                self.assertEqual(subtitles.timestamp_to_timecode("12:00:00,000", rate, True), twelve_hours)
+                self.assertEqual(subtitles.tolerance_to_frames("21600s", rate), six_hour_frames)
+                self.assertEqual(subtitles.tolerance_to_frames("21600000ms", rate), six_hour_frames)
+
+    def test_one_frame_offsets_across_minute_hour_and_day(self):
+        for rate, last, first in [(29.97, "29", "02"), (59.94, "59", "04")]:
+            for before, after in [(f"00:00:59;{last}", f"00:01:00;{first}"),
+                                  (f"00:09:59;{last}", "00:10:00;00"),
+                                  (f"00:59:59;{last}", "01:00:00;00"),
+                                  (f"23:59:59;{last}", "24:00:00;00")]:
+                with self.subTest(rate=rate, before=before):
+                    self.assertEqual(subtitles.align_timecode(before, 1, rate), after)
+                    self.assertEqual(subtitles.align_timecode(after, -1, rate), before)
+
+    def test_clock_shift_only_needs_a_rate_when_the_gap_size_matters(self):
+        self.assertEqual(subtitles.add_seconds_to_time("00:00:59;08", 1), ("00:01:00;08", False))
+        with self.assertRaisesRegex(ValueError, "29.97"):
+            subtitles.add_seconds_to_time("00:00:59;00", 1)
+
+
 class ConversionTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -146,7 +197,80 @@ class ConversionTests(unittest.TestCase):
                 self.cli("hour.srt", "out.txt", "-of", "avid", "-r", rate, "-df")
                 self.assertIn("01:00:00;00 01:00:01;00", self.get("out.txt"))
                 self.cli("out.txt", "back.srt", "-if", "avid", "-r", rate, "-df")
-                self.assertIn("01:00:00,000 --> 01:00:01,001\nHour", self.get("back.srt"))
+                self.assertIn("00:59:59,996 --> 01:00:00,997\nHour", self.get("back.srt"))
+
+    def test_inferred_drop_frame_and_forced_colon_input(self):
+        self.put("df.csv", "01:00:00;00,01:00:01;00,Hour\n")
+        self.put("legacy.csv", "01:00:00:00,01:00:01:00,Hour\n")
+        for rate in ("29.97", "30000/1001", "59.94", "60000/1001"):
+            with self.subTest(rate=rate):
+                result = self.cli("df.csv", "out.srt", "-r", rate)
+                self.assertNotIn("Use drop-frame", result.stdout)
+                self.assertIn("00:59:59,996 --> 01:00:00,997", self.get("out.srt"))
+                self.cli("legacy.csv", "-o", "forced", "-of", "csv", "-of", "srt", "-r", rate, "-df")
+                self.assertEqual(self.rows("forced.csv"), [["01:00:00;00", "01:00:01;00", "Hour"]])
+                self.assertEqual(self.get("forced.srt"), self.get("out.srt"))
+
+    def test_alignment_and_seconds_offset_across_a_dropped_minute(self):
+        self.put("clip.csv", "00:00:59;02,00:00:59;08,Cue\n")
+        self.cli("clip.csv", "clock.csv", "-r", "29.97", "-s", "1")
+        self.assertEqual(self.rows("clock_offset+1s.csv"), [["00:01:00;02", "00:01:00;08", "Cue"]])
+        self.cli("clip.csv", "aligned.csv", "-r", "30000/1001", "-t", "00:00:01;00")
+        self.assertEqual(self.rows("aligned_alignedTo_00-00-01-00_29.97FPS.csv"),
+                         [["00:01:00;04", "00:01:00;10", "Cue"]])
+        self.cli("clip.csv", "edge.srt", "-r", "29.97", "-f", "00:00:59;29", "-t", "00:01:00;02")
+        self.assertIn("00:00:59,159 --> 00:00:59,359", self.get("edge_alignedTo_00-01-00-02_29.97FPS.srt"))
+
+    def test_combined_offsets_clamp_only_the_final_position(self):
+        for rate in ("29.97", "59.94"):
+            with self.subTest(rate=rate):
+                self.put("start.csv", "00:00:00;07,00:00:01;08,Cue\n")
+                result = self.cli("start.csv", "out.csv", "-r", rate, "-f", "00:00:01;00", "-s", "1")
+                self.assertEqual(self.rows(f"out_alignedTo_00-00-00-00_{rate}FPS_offset+1s.csv"),
+                                 [["00:00:00;07", "00:00:01;08", "Cue"]])
+                self.assertNotIn("clamped", result.stdout)
+
+    def test_merge_different_label_conventions_at_the_same_frame(self):
+        self.put("df.csv", "01:00:00;00,01:00:01;00,Drop\n")
+        self.put("ndf.csv", "00:59:56:12,00:59:57:12,Non-drop\n")
+        self.put("wall.srt", "1\n00:59:59,996 --> 01:00:00,997\nTimestamp\n\n")
+        for other, text in [("ndf.csv", "Non-drop"), ("wall.srt", "Timestamp")]:
+            self.cli("-i", other, "-i", "df.csv", "-r", "29.97", "-o", "out.csv")
+            self.assertEqual(self.rows("out.csv"), [["01:00:00;00", "01:00:01;00", text, "Drop"]])
+
+    def test_alignment_anchors_can_use_different_numbering(self):
+        for source, target, stamp in [("01:00:00:00", "01:00:00;00", "00:59:59,996"),
+                                      ("01:00:00;00", "01:00:00:00", "01:00:03,600")]:
+            with self.subTest(source=source):
+                self.put("clip.csv", f"{source},{source[:-2]}12,Cue\n")
+                self.cli("clip.csv", "out.srt", "-r", "29.97", "-f", source, "-t", target)
+                self.assertIn(f"\n{stamp} -->", self.get("out_alignedTo_01-00-00-00_29.97FPS.srt"))
+
+    def test_rebasing_uses_the_frame_difference_before_millisecond_truncation(self):
+        for rate, fields, stamps in [("29.97", ("02", "03"), ("066", "100")),
+                                     ("59.94", ("01", "02"), ("016", "033"))]:
+            with self.subTest(rate=rate):
+                self.put("reel.csv", f"01:00:00;{fields[0]},01:00:00;{fields[1]},First cue\n")
+                self.cli("reel.csv", "relative.srt", "-r", rate, "-f", "01:00:00;00")
+                self.assertIn(f"00:00:00,{stamps[0]} --> 00:00:00,{stamps[1]}",
+                              self.get(f"relative_alignedTo_00-00-00-00_{rate}FPS.srt"))
+
+    def test_reject_skipped_labels_and_unsupported_rates_before_writing(self):
+        self.put("out.srt", "existing output")
+        for rate, skipped in [("29.97", "00:01:00;01"), ("59.94", "00:01:00;03")]:
+            self.put("in.csv", f"{skipped},00:01:01;00,Invalid\n")
+            result = self.cli("in.csv", "out.srt", "-r", rate, code=2)
+            self.assertIn("skipped", result.stderr)
+            self.assertEqual(self.get("out.srt"), "existing output")
+        self.put("in.csv", "01:00:00;00,01:00:01;00,Cue\n")
+        self.cli("in.csv", "copy.md")  # A direct copy of marked labels needs no playback rate.
+        self.assertIn("01:00:00;00", self.get("copy.md"))
+        for options in [(), ("-r", "30"), ("-r", "23.976", "-df"), ("-r", "29.971", "-df")]:
+            self.assertIn("drop-frame", self.cli("in.csv", "out.srt", *options, code=2).stderr)
+        invalid_anchor = self.cli("in.csv", "out.srt", "-r", "29.97", "-f", "00:01:00;00",
+                                  "-t", "00:01:00;00", code=2)
+        self.assertIn("skipped", invalid_anchor.stderr)
+        self.assertEqual(self.get("out.srt"), "existing output")
 
     def test_csv_timestamps_are_normalized_before_alignment(self):
         self.put("raw.csv", '"00:00:01,800","00:00:02,000",Raw\n00:00:03:00,"00:00:04,040",Mixed\n')

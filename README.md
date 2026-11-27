@@ -37,10 +37,10 @@ Positional arguments (`input_file`, `output_file`) are optional when the equival
 | `-if`, `--inputformat` | *(auto)* | Input format. Required for `.txt` files (disambiguate Avid Subcap vs PR). Optional for `.csv`, `.srt`, `.md` — auto-detected from extension. Choices: `avid`, `csv`, `pr`, `srt`, `md`. |
 | `-of`, `--outputformat` | *(auto)* | Output format. Required for `.txt` output or when `-o` has no extension. Optional otherwise — auto-detected from `-o` extension. Repeatable to produce multiple outputs. Choices: `avid`, `csv`, `pr`, `srt`, `md`. |
 | `-m`, `--splitmulti N` | *(off)* | Split into N single-language files. Language columns beyond N are joined into the last file. |
-| `-r`, `--framerate F` | auto / 25 | Override framerate. Auto-detected for SRT input; defaults to 25 for other formats. |
-| `-f`, `--fromtimecode TC` | `00:00:00:00` | Origin timecode for alignment (format: `HH:MM:SS:FF`). |
+| `-r`, `--framerate F` | auto / 25 | Playback rate as a decimal or ratio, such as `29.97` or `30000/1001`. |
+| `-f`, `--fromtimecode TC` | `00:00:00:00` | Origin timecode for alignment, written as `HH:MM:SS:FF` or `HH:MM:SS;FF`. |
 | `-t`, `--totimecode TC` | `00:00:00:00` | Target timecode for alignment. When different from `-f`, the offset is applied to all captions. |
-| `-df`, `--dropframe` | *(auto)* | Force drop-frame timecode. If omitted and framerate is 29.97 or 59.94, prompts interactively. |
+| `-df`, `--dropframe` | *(auto)* | Force drop-frame numbering, including for colon-written source labels. Semicolon-marked cues or alignment anchors select a drop-frame timeline automatically. |
 | `-tl`, `--tolerance N` | `0` | Merge tolerance for combine mode. Accepts frames (`5` / `5f`), milliseconds (`200ms`), or seconds (`0.5s`). |
 | `-s`, `--offsetseconds N` | `0` | Shift by N whole seconds. Endpoints before zero are clamped with a warning. A shift onto a skipped drop-frame label uses the first valid frame of that minute. |
 | `-c`, `--copytimestamp` | *(off)* | Skip timestamp ↔ timecode conversion when reading/writing SRT. Preserves raw `HH:MM:SS,mmm` strings in CSV/MD roundtrips. Incompatible with alignment. |
@@ -62,15 +62,27 @@ If `-o` specifies a known extension (`.csv`, `.srt`, `.md`), the output format i
 
 **`-r` / `--framerate`**
 
-For SRT input the framerate is auto-detected from millisecond values in timestamps. Use `-r` to override. For all other input formats the default is 25 fps. The framerate affects timecode-to-timestamp conversion and timecode alignment math.
+For SRT input the detector estimates a common integer rate from the timestamps. Set `-r` explicitly for an NTSC timeline. The aliases `29.97` and `59.94` use the exact playback rates `30000/1001` and `60000/1001` for both drop-frame and non-drop-frame numbering. Other decimal rates are taken literally. You can also give a ratio such as `24000/1001`. The default for other input formats is 25 fps.
 
 **`-f` / `--fromtimecode` and `-t` / `--totimecode`**
 
-The script computes the frame difference `totimecode − fromtimecode` and offsets every caption. Use `HH:MM:SS:FF` format. An endpoint shifted before the start of the timeline lands on frame zero.
+Each alignment anchor identifies a frame at the chosen playback rate. By default `:` before the frame field means non-drop-frame and `;` means drop-frame. Forcing DF also treats colon-written anchors as DF. The script subtracts the two frame indices and adds that same signed frame count to every endpoint. At 29.97 fps, `-f '00:00:59;29' -t '00:01:00;02'` moves each cue forward exactly one frame. Quote semicolon timecodes in the shell. Subtitle hours continue through 24, so `24:00:00;00` can represent the following midnight.
 
 **`-df` / `--dropframe`**
 
-Enables drop-frame timecode (`HH:MM:SS;FF`). If omitted and the framerate is 29.97 or 59.94 (common drop-frame rates), the script prompts interactively. For all other framerates drop-frame is off by default.
+A semicolon before the frame field identifies a drop-frame source. Supply the playback rate for frame arithmetic or SRT conversion. A direct transfer of already marked labels between text formats can copy them as written. In mixed inputs the converter reads each source's numbering and expresses the result on the selected timeline. Use `-df` when a source writes drop-frame labels with colons. With an NTSC rate and no drop-frame markers, the interactive prompt offers the same override and defaults to non-drop-frame.
+
+At 29.97 fps the first two labels of each minute are skipped, except at multiples of ten minutes. The 59.94 text format counts individual frames through 59 and skips the first four labels on those same minutes. SRT timestamps measure elapsed milliseconds from frame zero. [SMPTE ST 12-1, §5.2](https://pub.smpte.org/latest/st12-1/st0012-1-2014.pdf) · [FFmpeg timecode numbering](https://ffmpeg.org/doxygen/trunk/timecode_8c_source.html)
+
+| Timecode at 30000/1001 fps | Frame index | SRT timestamp |
+|---|---:|---|
+| `00:00:59;29` | 1,799 | `00:01:00,026` |
+| `00:01:00;02` | 1,800 | `00:01:00,060` |
+| `00:10:00;00` | 17,982 | `00:09:59,999` |
+| `01:00:00;00` | 107,892 | `00:59:59,996` |
+| `01:00:00:00` (non-drop-frame) | 108,000 | `01:00:03,600` |
+
+To make SRT times relative to a reel that starts at `01:00:00;00`, use `-r 30000/1001 -f '01:00:00;00'`. A cue at `01:00:00;02` then starts at `00:00:00,066`. The converter subtracts the reel origin in frames and truncates to milliseconds only when writing SRT.
 
 **`-m` / `--splitmulti`**
 
@@ -94,7 +106,7 @@ When overlapping cues start within tolerance, the earlier start is used. Ends wi
 
 The shift adjusts the `HH:MM:SS` part and preserves the fraction wherever it is valid. An endpoint shifted before zero becomes `00:00:00,000` or frame zero. If the destination timecode skips the original frame number, the endpoint lands on the first valid frame of that minute (`;02` at 29.97 fps or `;04` at 59.94 fps).
 
-`-s` can be combined with `-c` to preserve SRT milliseconds exactly, and with `-f`/`-t` to apply frame alignment first and then the whole-second shift.
+For example, `-s 1` moves the 29.97 fps timecode `00:00:59;02` to `00:01:00;02`. A 30-frame alignment from that same starting point lands on `00:01:00;04`. On a raw SRT timestamp, `-c -s 1` adds exactly 1,000 milliseconds. When both offsets are given, the converter applies frame alignment first, shifts the displayed seconds, and clamps the final result at zero.
 
 **`-c` / `--copytimestamp`**
 
@@ -106,7 +118,7 @@ Format-specific behavior:
 - **Without `-c`**: SRT timestamps travel through frame-based timecode, so milliseconds that do not sit exactly on a frame boundary are rounded to the nearest frame (e.g. `,990` at 25 fps becomes `,000` of the next second). Use `-c` when millisecond-exact output is required.
 - **CSV/MD input with `-c`**: if the file contains timestamps, they are preserved as-is. If it contains timecodes, no conversion happens.
 - **Avid/PR with `-c`**: the user is prompted — `-c` has no effect on these formats since they always use timecode. Timestamps destined for avid/pr output are converted to timecode, while SRT/CSV/MD outputs produced in the same run keep the raw timestamps.
-- **Drop-frame timelines**: when SRT files originate from a drop-frame timeline (29.97 or 59.94 fps), use `-c` to avoid precision loss. The frame-to-millisecond math in drop-frame timecode is inherently lossy — converting through timecode and back can shift timestamps by a frame. `-c` preserves the original SRT millisecond values intact.
+- **Drop-frame timelines** — SRT input selects the nearest physical frame, with exact half-frame ties rounded to even. SRT output truncates its elapsed frame-start time to whole milliseconds. A valid frame at 29.97 or 59.94 fps round-trips to the same frame through SRT. Use `-c` to retain an original SRT timestamp that falls between frames.
 - **Incompatibilities**: `-c` cannot be used with timecode alignment (`-f`/`-t`), in both single-file and combine mode.
 
 **`-qr` / `--quoteread` and `-qw` / `--quotewrite`**
