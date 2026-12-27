@@ -373,7 +373,7 @@ def read_csv(lines, quotechar):
 
 def read_pr(lines):
     blocks = []
-    tc_pattern = re.compile(r"^\d\d.\d\d.\d\d.\d\d - \d\d.\d\d.\d\d.\d\d")
+    tc_pattern = re.compile(rf"^{FRAME_FIELDS.pattern} - {FRAME_FIELDS.pattern}\s*$")
     line_count = len(lines)
     tc_indices = [i for i in range(line_count) if tc_pattern.match(lines[i])]
     for idx, i in enumerate(tc_indices):
