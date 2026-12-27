@@ -114,6 +114,21 @@ class ConversionTests(unittest.TestCase):
                 self.assertEqual(self.get(base + ".md"), f"# {base}\n\n" + md_row)
                 self.assertEqual(self.rows(base + ".csv"), [["00:00:01:00", "00:00:02:05", "Yes | 是", "Hello, world"]])
 
+    def test_premiere_round_trip_with_wide_timecodes(self):
+        rows = [["00:00:00:99", "00:00:00:100", "Before"],
+                ["00:00:00:100", "00:00:01:00", "Frame 100"],
+                ["99:59:59:00", "100:00:00:00", "Across 100 hours"],
+                ["100:00:00:00", "100:00:01:00", "Hour 100"]]
+        self.put("subs.csv", "".join(",".join(row) + "\n" for row in rows))
+        self.cli("subs.csv", "edit.txt", "-of", "pr", "-r", "120")
+        self.cli("edit.txt", "back.csv", "-if", "pr", "-r", "120")
+        self.assertEqual(self.rows("back.csv"), rows)
+
+    def test_premiere_timing_must_fill_the_line(self):
+        caption = "100:00:00:00 - 101:00:00:00 - Scene notes"
+        blocks = subtitles.read_pr(["00.00.00;00 - 00.00.01;00  \r\n", caption + "\n"])
+        self.assertEqual(blocks, [subtitles.CaptionBlock("00.00.00;00", "00.00.01;00", [caption])])
+
     def test_source_collisions_are_rejected_before_any_output(self):
         self.put("cut.txt", "<begin subtitles>\n00:00:00:00 00:00:01:00\nHello\n\n<end subtitles>\n")
         original = (self.directory / "cut.txt").read_bytes()
