@@ -461,7 +461,7 @@ def write_md(blocks):
 
 def read_md(lines):
     blocks = []
-    tc_re = re.compile(rf"(?:{TIMECODE}|{TIMESTAMP})")
+    tc_re = re.compile(rf"(?:{FRAME_FIELDS.pattern}|{TIMESTAMP})")
     sep_re = re.compile(r"^\|[\s\-:]+\|")
     for line in lines:
         stripped = line.strip()

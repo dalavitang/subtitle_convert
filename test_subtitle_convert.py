@@ -85,6 +85,12 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, (args, result.stdout, result.stderr))
         return result
 
+    def test_dotted_premiere_timecodes_survive_markdown_round_trip(self):
+        self.put("cue.txt", "00.00.01.05 - 00.00.02.10\nHello\n")
+        self.cli("cue.txt", "cue.md", "-if", "pr", "-r", "25")
+        self.cli("cue.md", "cue.srt", "-r", "25")
+        self.assertEqual(self.get("cue.srt"), "1\n00:00:01,200 --> 00:00:02,400\nHello\n\n")
+
     def test_documented_markdown_round_trip(self):
         original = ("1\n00:00:01,123 --> 00:00:02,456\nYes | 是\nSecond line\n\n"
                     "2\n00:01:01,007 --> 00:01:02,999\nAgain\n\n")
